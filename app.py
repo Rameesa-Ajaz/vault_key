@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import html
 import json
 import math
@@ -8,7 +9,6 @@ import string
 import time
 
 import streamlit as st
-from cryptography.fernet import Fernet, InvalidToken
 
 st.set_page_config(page_title="VaultKey", page_icon="🔐", layout="centered", initial_sidebar_state="collapsed")
 
@@ -18,6 +18,45 @@ SYMBOLS = "!@#$%^&*()-_=+"
 
 
 # ---------------------------------------------------------------- security helpers
+class InvalidToken(Exception):
+    pass
+
+
+class Fernet:
+    """Authenticated encryption using only the standard library (HMAC-SHA256)."""
+
+    def __init__(self, key):
+        key = key.encode() if isinstance(key, str) else key
+        self.enc = hmac.new(key, b"encrypt", hashlib.sha256).digest()
+        self.mac = hmac.new(key, b"authenticate", hashlib.sha256).digest()
+
+    @staticmethod
+    def generate_key() -> bytes:
+        return base64.urlsafe_b64encode(secrets.token_bytes(32))
+
+    def _xor(self, nonce: bytes, data: bytes) -> bytes:
+        stream = b"".join(
+            hmac.new(self.enc, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()
+            for i in range((len(data) + 31) // 32)
+        )
+        return bytes(a ^ b for a, b in zip(data, stream))
+
+    def encrypt(self, data: bytes) -> bytes:
+        nonce = secrets.token_bytes(16)
+        body = nonce + self._xor(nonce, data)
+        return base64.urlsafe_b64encode(body + hmac.new(self.mac, body, hashlib.sha256).digest())
+
+    def decrypt(self, token: bytes) -> bytes:
+        try:
+            raw = base64.urlsafe_b64decode(token)
+        except ValueError:
+            raise InvalidToken
+        body, tag = raw[:-32], raw[-32:]
+        if len(body) < 16 or not hmac.compare_digest(tag, hmac.new(self.mac, body, hashlib.sha256).digest()):
+            raise InvalidToken
+        return self._xor(body[:16], body[16:])
+
+
 def derive_key(secret: str, salt: str) -> bytes:
     raw = hashlib.pbkdf2_hmac("sha256", secret.encode(), salt.encode(), 600_000)
     return base64.urlsafe_b64encode(raw)
